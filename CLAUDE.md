@@ -8,6 +8,7 @@ This monorepo contains data-fetching apps that collect data from external source
 |---|---|---|
 | mqtt2pubsub | `mqtt2pubsub/` | Subscribes to MQTT topics, forwards messages to Pub/Sub |
 | evohome-poller | `evohome-poller/` | (in progress) |
+| shelly-thermostat | `shelly-thermostat/` | Night-tariff heating: Shelly H&T → plug over MQTT, history + live dashboard (runs locally in an Apple container) |
 
 ## Repository Structure
 

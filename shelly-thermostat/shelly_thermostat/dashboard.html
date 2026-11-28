@@ -1,0 +1,236 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Shelly thermostat</title>
+<style>
+  :root { --bg:#0f1419; --card:#1a2129; --fg:#e6edf3; --mute:#8b98a5; --ok:#3fb950; --bad:#f85149; --t:#ff9f43; --h:#4dabf7; --p:#a78bfa; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:15px system-ui,sans-serif; background:var(--bg); color:var(--fg); }
+  header { display:flex; align-items:center; gap:10px; padding:14px 20px; border-bottom:1px solid #26303a; flex-wrap:wrap; }
+  header h1 { font-size:18px; margin:0; flex:1; }
+  .pill { padding:3px 10px; border-radius:99px; font-size:12px; background:#26303a; color:var(--mute); }
+  .pill.ok { background:#12331b; color:var(--ok); } .pill.bad { background:#3d1614; color:var(--bad); }
+  main { padding:20px; max-width:1000px; margin:auto; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(200px,1fr)); gap:14px; margin-bottom:16px; }
+  .card { background:var(--card); border-radius:12px; padding:16px; margin-bottom:16px; }
+  .grid .card { margin:0; }
+  .label { color:var(--mute); font-size:12px; text-transform:uppercase; letter-spacing:.05em; }
+  .val { font-size:38px; font-weight:600; margin-top:6px; }
+  .sub { color:var(--mute); font-size:12px; margin-top:4px; }
+  canvas { width:100%; height:300px; display:block; }
+  input { padding:8px; border-radius:8px; border:1px solid #33404c; background:#0f1419; color:var(--fg); }
+  button { padding:8px 14px; border-radius:8px; border:0; background:#26303a; color:var(--fg); cursor:pointer; }
+  button:disabled { opacity:.45; cursor:not-allowed; }
+  button.active { background:#2f6feb; } button.active.on { background:#238636; } button.active.off { background:#8b3a3a; }
+  .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-top:10px; }
+  form { display:grid; grid-template-columns:repeat(auto-fit,minmax(190px,1fr)); gap:10px; margin-top:12px; }
+  #log { font:12px ui-monospace,monospace; color:var(--mute); max-height:160px; overflow:auto; white-space:pre-wrap; }
+  details summary { cursor:pointer; color:var(--mute); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Shelly thermostat</h1>
+  <span id="tariff" class="pill">tariff: ?</span>
+  <span id="pc" class="pill" title="collector heartbeat">collector: ?</span>
+  <span id="pk" class="pill" title="controller status heartbeat">controller: ?</span>
+  <span id="conn" class="pill bad">stream: connecting…</span>
+</header>
+<main>
+  <div class="grid">
+    <div class="card"><div class="label">Temperature</div><div class="val" style="color:var(--t)" id="temp">–</div><div class="sub" id="tempT"></div></div>
+    <div class="card"><div class="label">Humidity</div><div class="val" style="color:var(--h)" id="hum">–</div><div class="sub" id="humT"></div></div>
+    <div class="card"><div class="label">Plug</div><div class="val" id="plug">–</div><div class="sub" id="power"></div></div>
+  </div>
+
+  <div class="card">
+    <div class="label">Control</div>
+    <div class="row">
+      <button data-mode="on" class="m">Switch ON</button>
+      <button data-mode="off" class="m">Switch OFF</button>
+      <button data-mode="auto" class="m">Auto (night heating)</button>
+      <span class="sub" id="reason"></span>
+    </div>
+    <div class="sub" id="cmdMsg" style="margin-top:8px"></div>
+    <div class="sub">Buttons publish a retained MQTT message (<code>shelly-thermostat/mode</code>); the controller process acts on it and reports back through the live stream. "Auto" heats only at night between the thresholds shown in the chart.</div>
+  </div>
+
+  <div class="card">
+    <div class="row" style="margin:0 0 8px">
+      <span class="label" style="flex:1">History &nbsp;<span style="color:var(--t)">■ °C</span> <span style="color:var(--h)">■ %RH</span> <span style="color:var(--p)">▬ plug on</span></span>
+      <button class="r" data-h="6">6h</button><button class="r" data-h="24">24h</button>
+      <button class="r" data-h="168">7d</button><button class="r" data-h="720">30d</button>
+    </div>
+    <canvas id="chart"></canvas>
+    <div class="sub" id="histMsg"></div>
+  </div>
+
+  <div class="card">
+    <div class="label" style="margin-bottom:8px">Consumption &nbsp;<span style="color:#3fb950">■ current (A)</span> <span style="color:#f778ba">■ power (W)</span></div>
+    <canvas id="chart2" style="height:220px"></canvas>
+  </div>
+
+  <div class="card">
+    <div class="label">Plug on/off periods <span id="perRange"></span></div>
+    <div class="sub" id="perSum" style="font-size:14px;color:var(--fg)"></div>
+    <div id="perList" style="margin-top:8px;font:13px ui-monospace,monospace;max-height:220px;overflow:auto"></div>
+  </div>
+
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const KINDS = ['temp','hum','plug','current','power'];
+let hours = 24, hist = {}, latest = {}, state = {}, skew = 0, es = null, pending = null, rafId = 0;
+KINDS.forEach(k => hist[k] = []);
+
+const srvNow = () => Date.now()/1000 + skew;
+const ago = ts => { const s = Math.max(0, Math.round(srvNow() - ts)); return s < 60 ? s+'s ago' : s < 3600 ? Math.round(s/60)+'m ago' : s < 86400 ? Math.round(s/3600)+'h ago' : Math.round(s/86400)+'d ago'; };
+const fmtDur = s => { s = Math.round(s); const h = Math.floor(s/3600), m = Math.round(s%3600/60); return h ? `${h}h ${m}m` : `${m}m`; };
+const pill = (id, ok, txt) => { $(id).textContent = txt; $(id).className = 'pill ' + (ok ? 'ok' : 'bad'); };
+const status = () => state.status && typeof state.status.value === 'object' ? state.status.value : null;
+const schedule = () => { if (!rafId) rafId = requestAnimationFrame(() => { rafId = 0; render(); }); };
+
+/* 1) history first ... */
+async function load() {
+  document.querySelectorAll('.r').forEach(b => b.classList.toggle('active', +b.dataset.h === hours));
+  try {
+    const j = await (await fetch(`/api/history?hours=${hours}`)).json();
+    skew = j.now - Date.now()/1000;
+    KINDS.forEach(k => hist[k] = j.series[k] || []);
+    latest = j.latest; state = j.state;
+    $('histMsg').textContent = `${hist.temp.length} temperature samples in range`;
+    openStream(j.cursor);                 /* 2) ... then tap into the live stream, from that cursor */
+  } catch (e) { $('histMsg').textContent = 'history unavailable: ' + e.message; pill('conn', false, 'stream: server unreachable'); setTimeout(load, 5000); }
+  loadPeriods(); render();
+}
+
+function openStream(cursor) {
+  if (es) es.close();
+  es = new EventSource(`/api/stream?after=${cursor}`);     // reconnects by itself, resuming via Last-Event-ID
+  es.onopen = () => pill('conn', true, 'stream: live');
+  es.onerror = () => pill('conn', false, 'stream: reconnecting…');
+  es.addEventListener('sample', e => {
+    const s = JSON.parse(e.data);
+    latest[s.kind] = [s.v, s.ts];
+    if (hist[s.kind]) { hist[s.kind].push([s.ts, s.v]); const cut = srvNow() - hours*3600; while (hist[s.kind].length && hist[s.kind][0][0] < cut) hist[s.kind].shift(); }
+    schedule();
+  });
+  es.addEventListener('state', e => {
+    const s = JSON.parse(e.data);
+    state[s.key] = { value: s.value, ts: s.ts };
+    if (s.key === 'status') commandFeedback();
+    schedule();
+  });
+}
+
+function render() {
+  const L = k => latest[k], st = status();
+  if (L('temp')) { $('temp').textContent = L('temp')[0].toFixed(1)+' °C'; $('tempT').textContent = 'updated '+ago(L('temp')[1]); }
+  if (L('hum')) { $('hum').textContent = L('hum')[0].toFixed(0)+' %'; $('humT').textContent = 'updated '+ago(L('hum')[1]); }
+  if (L('plug')) { const on = L('plug')[0]; $('plug').textContent = on ? 'ON' : 'OFF'; $('plug').style.color = on ? 'var(--ok)' : 'var(--mute)'; }
+  if (L('power')) $('power').textContent = L('power')[0].toFixed(1)+' W' + (L('current') ? ` · ${L('current')[0].toFixed(2)} A` : '');
+  const hb = state['hb:collector'], hbOk = hb && srvNow() - hb.ts < 90;
+  pill('pc', hbOk, hbOk ? 'collector ok' : 'collector: no heartbeat');
+  const kOk = st && srvNow() - st.epoch < 150;
+  pill('pk', kOk, kOk ? 'controller ok' : 'controller: no status');
+  if (st) {
+    $('tariff').textContent = 'tariff: ' + (st.night ? 'night' : 'day');
+    $('reason').textContent = `mode ${st.mode} · ${st.reason}${st.dry_run ? ' · DRY RUN' : ''}`;
+    document.querySelectorAll('.m').forEach(b => b.className = 'm' + (b.dataset.mode === st.mode ? ' active ' + st.mode : ''));
+  }
+  draw();
+}
+
+/* control: publish over MQTT via the API; the controller's answer arrives on the stream */
+document.querySelectorAll('.m').forEach(b => b.onclick = async () => {
+  const mode = b.dataset.mode, msg = $('cmdMsg');
+  msg.style.color = 'var(--mute)'; msg.textContent = `sending "${mode}" …`;
+  try {
+    const r = await fetch('/api/mode', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({mode}) });
+    if (!r.ok) throw new Error(r.status === 503 ? 'control disabled (no MQTT writer configured)' : 'HTTP ' + r.status);
+    const j = await r.json();
+    if (!j.published) { msg.style.color = 'var(--bad)'; msg.textContent = `mode "${mode}" NOT published: ${j.detail}`; return; }
+    pending = { mode, t: srvNow() };
+    msg.textContent = `mode "${mode}" published (${j.detail}); waiting for the controller …`;
+    setTimeout(() => { if (pending && pending.mode === mode) { msg.style.color = 'var(--bad)'; msg.textContent = `no response from the controller to "${mode}" — is it running?`; pending = null; } }, 15000);
+  } catch (e) { msg.style.color = 'var(--bad)'; msg.textContent = 'command failed: ' + e.message; }
+});
+function commandFeedback() {
+  const st = status(); if (!st || !pending || st.mode !== pending.mode) return;
+  const c = st.last_command, msg = $('cmdMsg');
+  if (c && c.ts >= pending.t) {
+    msg.style.color = c.ok ? 'var(--ok)' : 'var(--bad)';
+    msg.textContent = `controller: plug command "${c.cmd}" ${c.ok ? 'sent (' + c.detail + ')' : 'FAILED – ' + c.detail}`;
+  } else if (st.epoch >= pending.t) {
+    msg.style.color = 'var(--ok)'; msg.textContent = `controller applied mode "${st.mode}" (${st.reason})`;
+  } else return;
+  pending = null;
+}
+document.querySelectorAll('.r').forEach(b => b.onclick = () => { hours = +b.dataset.h; load(); });
+
+async function loadPeriods() {
+  try {
+    const j = await (await fetch(`/api/periods?hours=${hours}`)).json();
+    $('perRange').textContent = `(last ${hours >= 48 ? hours/24+' d' : hours+' h'})`;
+    $('perSum').textContent = `ON for ${fmtDur(j.on_seconds)} · ${j.switch_ons} switch-on(s) · ${j.energy_wh.toFixed(1)} Wh consumed`;
+    const f = t => new Date(t*1000).toLocaleString([], {month:'short', day:'numeric', hour:'2-digit', minute:'2-digit'});
+    $('perList').innerHTML = j.periods.slice().reverse().map(p =>
+      `<div style="color:${p.on ? 'var(--ok)' : 'var(--mute)'}">${p.on ? 'ON ' : 'OFF'}  ${f(p.start)} → ${f(p.end)}  (${fmtDur(p.end-p.start)})</div>`
+    ).join('') || '<span class="sub">no plug state recorded yet</span>';
+  } catch (e) { $('perSum').textContent = ''; }
+}
+
+function setup(id) {
+  const c = $(id), dpr = devicePixelRatio || 1, W = c.clientWidth, H = c.clientHeight;
+  c.width = W*dpr; c.height = H*dpr;
+  const g = c.getContext('2d'); g.scale(dpr, dpr); g.clearRect(0, 0, W, H);
+  const now = srvNow(), t0 = now - hours*3600, pad = {l:44, r:44, t:10, b:24};
+  const x = t => pad.l + (t-t0)/(now-t0) * (W-pad.l-pad.r);
+  g.font = '11px system-ui'; g.fillStyle = '#8b98a5'; g.textAlign = 'center';
+  for (let i = 0; i <= 4; i++) { const t = t0 + (now-t0)*i/4; g.fillText(new Date(t*1000).toLocaleString([], hours>48 ? {month:'short',day:'numeric'} : {hour:'2-digit',minute:'2-digit'}), x(t), H-6); }
+  return {g, W, H, now, t0, pad, x};
+}
+function trace({g, W, H, t0, pad, x}, k, color, side, lo, hi, unit, lw=2) {
+  const pts = hist[k].filter(p => p[0] >= t0); if (!pts.length) return null;
+  const y = v => pad.t + (1-(v-lo)/(hi-lo)) * (H-pad.t-pad.b);
+  g.strokeStyle = color; g.lineWidth = lw; g.beginPath();
+  pts.forEach((p, i) => i ? g.lineTo(x(p[0]), y(p[1])) : g.moveTo(x(p[0]), y(p[1]))); g.stroke();
+  g.fillStyle = color; g.textAlign = side === 'l' ? 'right' : 'left';
+  const tx = side === 'l' ? pad.l-6 : W-pad.r+6;
+  g.fillText(hi.toFixed(1)+unit, tx, pad.t+8); g.fillText(lo.toFixed(1), tx, H-pad.b);
+  return y;
+}
+function range(k, extra=[], zero=false) {
+  const vs = hist[k].map(p => p[1]).concat(extra); if (!vs.length) return [0, 1];
+  let lo = zero ? 0 : Math.min(...vs), hi = Math.max(...vs, lo + 0.1);
+  if (!zero && hi-lo < 1) { lo -= .5; hi += .5; }
+  const m = (hi-lo)*.1; return [zero ? 0 : lo-m, hi+m];
+}
+
+function draw() {
+  const P = setup('chart'), {g, H, W, t0, now, pad, x} = P;
+  g.fillStyle = 'rgba(167,139,250,.18)';
+  let on = null; const pl = hist.plug.filter(p => p[0] >= t0);
+  pl.forEach(([t, v], i) => { if (v && on === null) on = t; if ((!v || i === pl.length-1) && on !== null) { g.fillRect(x(on), pad.t, Math.max(2, x(v ? now : t)-x(on)), H-pad.t-pad.b); on = null; } });
+  const st = status(), thr = st ? [st.on_below, st.off_above] : [];
+  const [tl, th] = range('temp', thr);
+  const yT = trace(P, 'temp', '#ff9f43', 'l', tl, th, '');
+  if (yT) { g.setLineDash([5,4]); g.lineWidth = 1; g.strokeStyle = 'rgba(255,159,67,.55)'; thr.forEach(v => { g.beginPath(); g.moveTo(pad.l, yT(v)); g.lineTo(W-pad.r, yT(v)); g.stroke(); }); g.setLineDash([]); }
+  const [hl, hh] = range('hum'); trace(P, 'hum', '#4dabf7', 'r', hl, hh, '');
+  if (!hist.temp.length) { g.fillStyle = '#8b98a5'; g.textAlign = 'left'; g.fillText('No data in this range yet…', pad.l+8, 30); }
+
+  const Q = setup('chart2');
+  const [cl, ch] = range('current', [], true), [wl, wh] = range('power', [], true);
+  trace(Q, 'current', '#3fb950', 'l', cl, ch, 'A', 1.5); trace(Q, 'power', '#f778ba', 'r', wl, wh, 'W', 1.5);
+  if (!hist.current.length && !hist.power.length) { Q.g.fillStyle = '#8b98a5'; Q.g.textAlign = 'left'; Q.g.fillText('No consumption data in this range yet…', Q.pad.l+8, 30); }
+}
+
+addEventListener('resize', draw);
+setInterval(render, 5000); setInterval(loadPeriods, 60000);
+load();
+</script>
+</body>
+</html>

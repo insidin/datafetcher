@@ -1,0 +1,8 @@
+.env
+.env.*
+!.env.example
+thermostat.db*
+*.tar
+tests/
+__pycache__/
+.pytest_cache/
